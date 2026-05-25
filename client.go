@@ -179,9 +179,12 @@ func VerifyWebhookSignature(signatureHeader string, rawBody []byte, secret strin
 
 func (c *Client) doJSON(ctx context.Context, method, path string, q url.Values, body any) (map[string]any, error) {
 	u, _ := url.Parse(c.baseURL + path)
-	if q != nil {
-		u.RawQuery = q.Encode()
+	// Auth travels in the query string (?api_key=) - the documented approach.
+	if q == nil {
+		q = url.Values{}
 	}
+	q.Set("api_key", c.apiKey)
+	u.RawQuery = q.Encode()
 	var buf io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -194,7 +197,6 @@ func (c *Client) doJSON(ctx context.Context, method, path string, q url.Values, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("User-Agent", "amazonscraperapi-go/0.1.0")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
