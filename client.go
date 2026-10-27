@@ -56,7 +56,8 @@ func New(apiKey string, opts ...Option) *Client {
 	c := &Client{
 		apiKey:  apiKey,
 		baseURL: DefaultBaseURL,
-		http:    &http.Client{Timeout: 60 * time.Second},
+		// 120s: the API's own ceiling. Slow but successful scrapes can take 70s+.
+		http: &http.Client{Timeout: 120 * time.Second},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -64,15 +65,32 @@ func New(apiKey string, opts ...Option) *Client {
 	return c
 }
 
-// Error is returned on non-2xx responses.
+// Error is returned on non-2xx responses. Body is nil when the response was
+// not JSON (for example a proxy or CDN error page in between).
 type Error struct {
 	StatusCode int
 	Body       map[string]any
 }
 
+// Code returns the error code from the body, e.g. "target_unreachable" or
+// "INSUFFICIENT_CREDITS", or "" if there is none. The API returns two shapes:
+// {"error": "code"} for scrape outcomes and {"error": {"code": "..."}} for
+// account and limit errors.
+func (e *Error) Code() string {
+	switch v := e.Body["error"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		if c, ok := v["code"].(string); ok {
+			return c
+		}
+	}
+	return ""
+}
+
 func (e *Error) Error() string {
-	if msg, ok := e.Body["error"].(string); ok {
-		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, msg)
+	if code := e.Code(); code != "" {
+		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, code)
 	}
 	return fmt.Sprintf("HTTP %d", e.StatusCode)
 }
@@ -103,12 +121,12 @@ type BatchCreateParams struct {
 
 // BatchCreateResponse is returned from CreateBatch.
 type BatchCreateResponse struct {
-	ID                      string `json:"id"`
-	Status                  string `json:"status"`
-	TotalCount              int    `json:"total_count"`
-	CreatedAt               string `json:"created_at"`
-	WebhookSignatureSecret  string `json:"webhook_signature_secret,omitempty"`
-	PollURL                 string `json:"poll_url"`
+	ID                     string `json:"id"`
+	Status                 string `json:"status"`
+	TotalCount             int    `json:"total_count"`
+	CreatedAt              string `json:"created_at"`
+	WebhookSignatureSecret string `json:"webhook_signature_secret,omitempty"`
+	PollURL                string `json:"poll_url"`
 }
 
 // Product calls GET /v1/amazon/product and returns the raw JSON as a map.
@@ -197,7 +215,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, q url.Values, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "amazonscraperapi-go/0.1.0")
+	req.Header.Set("User-Agent", "amazonscraperapi-go/0.1.6")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -208,11 +226,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, q url.Values, 
 	defer resp.Body.Close()
 
 	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, errors.New("failed to decode response body: " + err.Error())
-	}
+	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Keep the status even when the body is not JSON.
 		return nil, &Error{StatusCode: resp.StatusCode, Body: out}
+	}
+	if decodeErr != nil {
+		return nil, errors.New("failed to decode response body: " + decodeErr.Error())
 	}
 	return out, nil
 }

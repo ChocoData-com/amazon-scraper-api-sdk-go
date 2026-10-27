@@ -56,30 +56,32 @@ func main() {
         log.Fatal(err)
     }
     fmt.Println(product["title"])
-    // Apple AirPods Pro (2nd Generation)...
-    fmt.Println(product["price"])
-    // map[current:199 currency:USD was:249]
+    // LEGEND COOKWARE 5-Ply Stainless Steel Cookware Set, 14-Piece...
+    fmt.Println(product["price"], product["currency"])
+    // 549.99 USD
 }
 ```
 
-### Example output
+### Example output (trimmed, ~55 fields in total)
 
 ```go
 map[string]any{
-    "asin":         "B09HN3Q81F",
-    "title":        "Apple AirPods Pro (2nd Generation)...",
-    "brand":        "Apple",
-    "price":        map[string]any{"current": 199.0, "currency": "USD", "was": 249.0},
-    "rating":       map[string]any{"average": 4.7, "count": 58214},
-    "availability": "In Stock",
-    "buybox":       map[string]any{"seller": "Amazon.com", "prime": true},
-    "images":       []any{"https://m.media-amazon.com/images/I/...jpg"},
-    "bullets":      []any{"Active Noise Cancellation...", "Adaptive Audio..."},
-    "variants":     []any{},
+    "asin":                "B09HN3Q81F",
+    "title":               "LEGEND COOKWARE 5-Ply Stainless Steel Cookware Set, 14-Piece...",
+    "brand":               "LEGEND COOKWARE",
+    "price":               549.99,
+    "price_strikethrough": nil,
+    "currency":            "USD",
+    "rating":              4.5,
+    "reviews_count":       865.0, // JSON numbers decode as float64
+    "stock":               "In Stock",
+    "is_prime":            true,
+    "images":              []any{"https://m.media-amazon.com/images/I/71Q3a8JH5NL._AC_SY355_.jpg", "..."},
+    "bullet_points":       "5-PLY STAINLESS STEEL COOKWARE HEATS EVENLY - Five layers of steel...",
 }
 ```
 
-Access fields by casting, or use `encoding/json` with a typed struct if you prefer strong typing.
+Responses are `map[string]any`. Read fields with type assertions, or re-marshal into your own struct with `encoding/json` if you prefer strong typing.
 
 ## Keyword search
 
@@ -93,8 +95,11 @@ results, err := client.Search(ctx, amz.SearchParams{
 if err != nil {
     log.Fatal(err)
 }
-for _, r := range results.Results {
-    fmt.Printf("%d. %s - %v\n", r.Position, r.Title, r.Price)
+products, _ := results["products"].([]any)
+for _, item := range products {
+    p := item.(map[string]any)
+    // Sponsored cards have sponsored_position instead of organic_position.
+    fmt.Printf("%v. %v - %v\n", p["organic_position"], p["title"], p["price"])
 }
 ```
 
@@ -118,7 +123,7 @@ fmt.Println("webhook secret:", batch.WebhookSignatureSecret)
 
 // Alternative: poll
 status, _ := client.GetBatch(ctx, batch.ID)
-fmt.Printf("%d / %d processed\n", status.ProcessedCount, status.TotalCount)
+fmt.Printf("%v / %v processed\n", status["processed_count"], status["total_count"])
 ```
 
 ## Verifying webhook signatures
@@ -133,9 +138,9 @@ func asaWebhookHandler(w http.ResponseWriter, r *http.Request) {
         http.Error(w, "invalid signature", http.StatusUnauthorized)
         return
     }
-    var payload amz.BatchPayload
+    var payload map[string]any
     json.Unmarshal(raw, &payload)
-    // process payload.Results
+    // process payload["results"]
     w.WriteHeader(http.StatusOK)
 }
 ```
@@ -149,9 +154,8 @@ Building a production-grade Amazon scraper in-house is a 2-4 week engineering pr
 | **Amazon CAPTCHAs / robot pages** | Auto-retried through a heavier proxy tier (datacenter, residential, premium) |
 | **Brittle CSS selectors** | Extractors update as Amazon changes layouts; your code doesn't |
 | **20+ marketplaces** | `com`, `co.uk`, `de`, `co.jp`, `com.br`, and more. Marketplace-specific parsing quirks handled. |
-| **Country-matched residential IPs** | Auto-routed by TLD; override with `Country: "DE"` |
+| **Country-matched residential IPs** | Auto-routed by TLD |
 | **Rotating proxies + anti-fingerprinting** | Handled server-side |
-| **Rate-limit retries** | Transparent |
 | **Structured JSON output** | Title, price, rating, reviews, variants, seller, images. Parsed. |
 | **Batch/async jobs** | 1,000 ASINs submitted, webhook-delivered on completion |
 
@@ -159,16 +163,20 @@ Building a production-grade Amazon scraper in-house is a 2-4 week engineering pr
 
 ## Error handling
 
+Non-2xx responses return an `*amz.Error` with `StatusCode`, `Body` (the parsed JSON, or nil if the body was not JSON) and a `Code()` method returning the API's error code. The client does not retry on its own:
+
 ```go
-product, err := client.Product(ctx, amz.ProductParams{Query: "INVALID_ASIN"})
+product, err := client.Product(ctx, amz.ProductParams{Query: "B09HN3Q81F", Domain: "com"})
 if err != nil {
-    var ae *amz.APIError
+    var ae *amz.Error
     if errors.As(err, &ae) {
-        switch ae.Code {
+        switch ae.Code() {
         case "INSUFFICIENT_CREDITS":
             // top up
         case "RATE_LIMITED":
-            time.Sleep(ae.RetryAfter)
+            time.Sleep(time.Second)
+        case "target_unreachable":
+            time.Sleep(60 * time.Second) // not charged; retry once
         default:
             return err
         }
@@ -178,16 +186,18 @@ if err != nil {
 
 | HTTP | Code | When | Action |
 |---|---|---|---|
-| 400 | `INVALID_PARAMS` | Bad `query`/`domain`/`sort_by` | Fix request |
+| 400 | `invalid_params` | Bad `query`/`domain`/`sort_by` | Fix request |
 | 401 | `INVALID_API_KEY` | Missing or revoked key | Rotate key |
 | 402 | `INSUFFICIENT_CREDITS` | Balance empty | Top up |
-| 429 | `RATE_LIMITED` | Over 120 req/60s | Honor `Retry-After` |
+| 404 | `product_not_found` | ASIN delisted or not on this marketplace | Drop the ASIN |
+| 429 | `RATE_LIMITED` | Over request-rate budget | Back off, then retry |
 | 429 | `CONCURRENCY_LIMIT` | Over plan cap | Drop parallelism |
-| 502 | `target_unreachable` | Amazon / all tiers blocked | Retry 30s later. Not charged |
-| 502 | `amazon-robot-or-human` | Challenge unresolvable | Retry. Not charged |
-| 502 | `extraction_failed` | Unknown layout | Report `X-Request-Id`. Not charged |
+| 502 | `target_unreachable` | Amazon blocked every internal retry | Retry after 60s or more. Not charged |
+| 502 | `extraction_failed` | Unknown layout | Retry later; report `X-Request-Id` if it persists. Not charged |
 | 503 | `SERVICE_OVERLOADED` | Global circuit breaker | Honor `Retry-After: 60` |
 | 500 | `INTERNAL_ERROR` | Our bug | Report `X-Request-Id` |
+
+The default HTTP timeout is 120s (the API's own ceiling); pass your own client with `amz.WithHTTPClient(&http.Client{Timeout: ...})`.
 
 **Flat-credit promise:** non-2xx responses are free. A basic request costs 5 credits (billing unit; end-customer price is $0.90 per 1,000 basic requests PAYG). Future JS-rendered calls will cost 15 credits. `X-Request-Id` on every response.
 
@@ -199,7 +209,6 @@ if err != nil {
 
 - **Website:** https://www.amazonscraperapi.com/
 - **Docs:** https://amazonscraperapi.com/docs
-- **Status:** https://amazonscraperapi.com/status
 - **Pricing:** https://amazonscraperapi.com/pricing
 - **Node SDK:** [amazon-scraper-api-sdk](https://www.npmjs.com/package/amazon-scraper-api-sdk) · **Python SDK:** [amazonscraperapi-sdk](https://pypi.org/project/amazonscraperapi-sdk/) · **CLI:** [amazon-scraper-api-cli](https://www.npmjs.com/package/amazon-scraper-api-cli) · **MCP server:** [amazon-scraper-api-mcp](https://www.npmjs.com/package/amazon-scraper-api-mcp)
 
