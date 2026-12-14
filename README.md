@@ -4,7 +4,9 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/ChocoData-com/amazon-scraper-api-sdk-go)](https://goreportcard.com/report/github.com/ChocoData-com/amazon-scraper-api-sdk-go)
 [![license](https://img.shields.io/github/license/ChocoData-com/amazon-scraper-api-sdk-go)](./LICENSE)
 
-Official Go client for **[Amazon Scraper API](https://www.amazonscraperapi.com/)**. Pay only for successful (2xx) responses — non-2xx never cost you anything. Pricing starts at $0.90 per 1,000 requests on pay-as-you-go, drops to a flat **$0.50 per 1,000 requests** on Custom plans. 1,000 free requests on signup, no card. Idiomatic Go types, context-aware cancellation, works with the standard `net/http` client under the hood.
+Official Go client for **[Amazon Scraper API](https://www.amazonscraperapi.com/)**. Pay only for successful (2xx) responses: each successful request costs 5 credits and failed requests cost 0. Pricing starts at $0.90 / 1,000 requests (5,000 credits) on pay-as-you-go and drops to a flat **$0.50 / 1,000 requests (5,000 credits)** on Custom plans. The free tier is 1,000 requests (5,000 credits), one time, no card. Products, all sellers' offers, Best Sellers and New Releases charts, keyword search and async batches, for any delivery ZIP or postcode. Idiomatic Go types, context-aware cancellation, works with the standard `net/http` client under the hood.
+
+> **Full docs & endpoint reference:** https://amazonscraperapi.com/docs
 
 ## Benchmark (live production, 2026-04)
 
@@ -15,10 +17,10 @@ Measured on our own infrastructure against a 30-query mixed international set:
 | Median latency (product, US) | **~2.6 s** |
 | P95 latency | **~6 s** |
 | P99 latency | ~10.5 s |
-| Price / 1,000 Amazon products | **$0.50** flat |
+| Price | **$0.50 / 1,000 requests (5,000 credits)** on Custom plans |
 | Concurrent threads (entry paid plan) | **50** |
 | Marketplaces supported | **20+** |
-| Billing unit | per successful (2xx) response |
+| Billing unit | per successful (2xx) request, 5 credits; failed requests cost 0 |
 
 ---
 
@@ -103,6 +105,72 @@ for _, item := range products {
 }
 ```
 
+## All sellers' offers for an ASIN
+
+`Offers` returns every seller's offer from Amazon's offer panel: price, shipping, condition, seller rating, FBA and the Buy Box winner. 10 offers per page, 5 credits per page returned.
+
+```go
+o, err := client.Offers(ctx, amz.OffersParams{Query: "B09HN3Q81F", Domain: "com", ZipCode: "10001"})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println("total offers:", o["total_offers"])
+for _, item := range o["offers"].([]any) {
+    offer := item.(map[string]any)
+    fmt.Println(offer["position"], offer["seller_name"], offer["price"], offer["shipping_price"])
+}
+
+// Every page in one request (5 credits per page returned, capped by MaxPages):
+all, _ := client.Offers(ctx, amz.OffersParams{Query: "B09HN3Q81F", AllPages: true, MaxPages: 3, Condition: "new"})
+fmt.Println(all["pages_fetched"], all["has_more"])
+```
+
+Filters: `Condition` (`"new"` or `"used"`), `PrimeOnly`, `Page` (1-based) or `AllPages` with `MaxPages` (1-10).
+
+## Best Sellers and New Releases
+
+`Bestsellers` returns one chart page: 50 ranked products with ASIN, title, price, rating and reviews, plus the category's breadcrumbs and subcategory node ids. 5 credits per page; a partial page (`"partial": true`) is free.
+
+```go
+chart, err := client.Bestsellers(ctx, amz.BestsellersParams{Domain: "com", Category: "electronics", Page: 1})
+if err != nil {
+    log.Fatal(err)
+}
+for _, item := range chart["items"].([]any) {
+    p := item.(map[string]any)
+    fmt.Println(p["rank"], p["asin"], p["title"], p["price"])
+}
+
+// Hot New Releases, ranks 51-100:
+fresh, _ := client.Bestsellers(ctx, amz.BestsellersParams{Domain: "de", List: "new_releases", Category: "ce-de", Page: 2})
+```
+
+`Category` takes a browse node id (`"281407"`), a department slug (`"electronics"`), `"slug/node"`, or an Amazon chart URL. Leave it empty for the all-departments page.
+
+### Category ids (free)
+
+`BestsellerCategories` returns departments and subcategories with their node ids. It costs 0 credits and is cached for 24 hours.
+
+```go
+root, _ := client.BestsellerCategories(ctx, amz.BestsellerCategoriesParams{Domain: "com"})
+for _, item := range root["subcategories"].([]any) {
+    c := item.(map[string]any)
+    fmt.Println(c["name"], c["slug"], c["node"])
+}
+```
+
+## Delivery location (ZIP code / postcode)
+
+Set `ZipCode` on `ProductParams`, `SearchParams` or `OffersParams` to get price, Buy Box, stock and delivery dates as a shopper at that address sees them. No extra credits.
+
+```go
+p, _ := client.Product(ctx, amz.ProductParams{Query: "B01N5IB20Q", Domain: "com", ZipCode: "96813"})
+fmt.Println(p["delivery_location"])
+// map[city:HONOLULU country_code:US label:Deliver to Honolulu 96813 source:zip_code zip_code:96813]
+```
+
+Supported: `com` (ZIP), `co.uk` (postcode), `de` (PLZ), `fr` (product only), `it`, `es`, `ca`, `com.mx`, `com.br`, `co.jp`, `se`, `pl`, `in`, `sg`. Other marketplaces return 400. If Amazon will not render the requested location you get `502 location_unavailable` (not charged), never data for another address. See the [delivery location guide](https://amazonscraperapi.com/docs/guides/delivery-location).
+
 ## Async batch (up to 1,000 ASINs with webhook callback)
 
 ```go
@@ -125,6 +193,8 @@ fmt.Println("webhook secret:", batch.WebhookSignatureSecret)
 status, _ := client.GetBatch(ctx, batch.ID)
 fmt.Printf("%v / %v processed\n", status["processed_count"], status["total_count"])
 ```
+
+Batch `Endpoint` can be `amazon.product`, `amazon.search`, `amazon.offers` or `amazon.bestsellers` (bestsellers items take `domain`, `list`, `category`, `page` and no `query`).
 
 ## Verifying webhook signatures
 
@@ -190,20 +260,33 @@ if err != nil {
 | 401 | `INVALID_API_KEY` | Missing or revoked key | Rotate key |
 | 402 | `INSUFFICIENT_CREDITS` | Balance empty | Top up |
 | 404 | `product_not_found` | ASIN delisted or not on this marketplace | Drop the ASIN |
+| 404 | `category_not_found` | No Best Sellers chart for this category | Check the id with `BestsellerCategories` |
 | 429 | `RATE_LIMITED` | Over request-rate budget | Back off, then retry |
 | 429 | `CONCURRENCY_LIMIT` | Over plan cap | Drop parallelism |
 | 502 | `target_unreachable` | Amazon blocked every internal retry | Retry after 60s or more. Not charged |
 | 502 | `extraction_failed` | Unknown layout | Retry later; report `X-Request-Id` if it persists. Not charged |
+| 502 | `location_unavailable` | Amazon did not accept the requested `ZipCode` right now | Retry after 60s or more. Not charged |
 | 503 | `SERVICE_OVERLOADED` | Global circuit breaker | Honor `Retry-After: 60` |
 | 500 | `INTERNAL_ERROR` | Our bug | Report `X-Request-Id` |
 
 The default HTTP timeout is 120s (the API's own ceiling); pass your own client with `amz.WithHTTPClient(&http.Client{Timeout: ...})`.
 
-**Flat-credit promise:** non-2xx responses are free. A basic request costs 5 credits (billing unit; end-customer price is $0.90 per 1,000 basic requests PAYG). Future JS-rendered calls will cost 15 credits. `X-Request-Id` on every response.
+**Billing:** each successful request costs 5 credits and failed (non-2xx) requests cost 0, so $0.90 / 1,000 requests (5,000 credits) on pay-as-you-go. Offers cost 5 credits per page returned, a Best Sellers page costs 5 credits (partial pages are free), and the categories endpoint is free. `X-Request-Id` on every response.
+
+## Endpoints
+
+| Method | Endpoint | Cost |
+|---|---|---|
+| `Product` | `GET /api/v1/amazon/product` | 5 credits |
+| `Search` | `GET /api/v1/amazon/search` | 5 credits per page |
+| `Offers` | `GET /api/v1/amazon/offers` | 5 credits per page returned |
+| `Bestsellers` | `GET /api/v1/amazon/bestsellers` | 5 credits per page; partial pages free |
+| `BestsellerCategories` | `GET /api/v1/amazon/bestsellers/categories` | free |
+| `CreateBatch` / `GetBatch` | `/api/v1/amazon/batch` | per item, as above |
 
 ## Get an API key
 
-[app.amazonscraperapi.com](https://app.amazonscraperapi.com). **1,000 free requests on signup, no credit card required.**
+[app.amazonscraperapi.com](https://app.amazonscraperapi.com). **1,000 free requests (5,000 credits), one time, no credit card required.**
 
 ## Links
 

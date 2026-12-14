@@ -101,6 +101,11 @@ type ProductParams struct {
 	Domain   string `json:"domain,omitempty"`
 	Language string `json:"language,omitempty"`
 	AddHTML  bool   `json:"add_html,omitempty"`
+	// ZipCode sets the delivery location: price, Buy Box, stock and delivery
+	// dates as a shopper at this postal code sees them. US ZIP ("10001"), UK
+	// postcode ("SW1A 1AA"), DE PLZ ("10115"); also fr, it, es, ca, com.mx,
+	// com.br, co.jp, se, pl, in, sg. No extra credits.
+	ZipCode string `json:"zip_code,omitempty"`
 }
 
 // SearchParams for the /v1/amazon/search endpoint.
@@ -110,6 +115,50 @@ type SearchParams struct {
 	SortBy    string `json:"sort_by,omitempty"`
 	StartPage int    `json:"start_page,omitempty"`
 	Pages     int    `json:"pages,omitempty"`
+	// ZipCode sets the delivery location (not available for search on amazon.fr).
+	ZipCode string `json:"zip_code,omitempty"`
+}
+
+// OffersParams for the /v1/amazon/offers endpoint: every seller's offer for
+// one ASIN, 10 per page, 5 credits per page returned.
+type OffersParams struct {
+	Query  string `json:"query"` // the 10-character ASIN
+	Domain string `json:"domain,omitempty"`
+	// Page is the 1-based offers page. Not combinable with AllPages.
+	Page int `json:"page,omitempty"`
+	// AllPages fetches every page up to MaxPages in one request.
+	AllPages bool `json:"all_pages,omitempty"`
+	// MaxPages caps AllPages (1-10, API default 10) and the credits reserved.
+	MaxPages int `json:"max_pages,omitempty"`
+	// Condition is "new" or "used".
+	Condition string `json:"condition,omitempty"`
+	PrimeOnly bool   `json:"prime_only,omitempty"`
+	ZipCode   string `json:"zip_code,omitempty"`
+}
+
+// BestsellersParams for the /v1/amazon/bestsellers endpoint: one page (50
+// ranks) of a Best Sellers or New Releases chart. 5 credits per page; partial
+// pages are free.
+type BestsellersParams struct {
+	Domain string `json:"domain,omitempty"`
+	// List is "best_sellers" (API default) or "new_releases".
+	List string `json:"list,omitempty"`
+	// Category is a browse node id ("281407"), a department slug
+	// ("electronics"), "slug/node", or an Amazon chart URL. Empty for the
+	// all-departments page.
+	Category string `json:"category,omitempty"`
+	// Page is 1 (ranks 1-50, API default) or 2 (ranks 51-100).
+	Page    int    `json:"page,omitempty"`
+	Country string `json:"country,omitempty"`
+}
+
+// BestsellerCategoriesParams for /v1/amazon/bestsellers/categories (free,
+// cached 24 h).
+type BestsellerCategoriesParams struct {
+	Domain   string `json:"domain,omitempty"`
+	List     string `json:"list,omitempty"`
+	Category string `json:"category,omitempty"`
+	Country  string `json:"country,omitempty"`
 }
 
 // BatchCreateParams creates a new async batch job.
@@ -143,6 +192,7 @@ func (c *Client) Product(ctx context.Context, p ProductParams) (map[string]any, 
 	if p.AddHTML {
 		q.Set("add_html", "true")
 	}
+	setIf(q, "zip_code", p.ZipCode)
 	return c.doJSON(ctx, "GET", "/api/v1/amazon/product", q, nil)
 }
 
@@ -162,7 +212,62 @@ func (c *Client) Search(ctx context.Context, p SearchParams) (map[string]any, er
 	if p.Pages > 0 {
 		q.Set("pages", fmt.Sprintf("%d", p.Pages))
 	}
+	setIf(q, "zip_code", p.ZipCode)
 	return c.doJSON(ctx, "GET", "/api/v1/amazon/search", q, nil)
+}
+
+// Offers calls GET /v1/amazon/offers: all sellers' offers for one ASIN
+// (5 credits per page returned).
+func (c *Client) Offers(ctx context.Context, p OffersParams) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("query", p.Query)
+	setIf(q, "domain", p.Domain)
+	if p.Page > 0 {
+		q.Set("page", fmt.Sprintf("%d", p.Page))
+	}
+	if p.AllPages {
+		q.Set("all_pages", "true")
+	}
+	if p.MaxPages > 0 {
+		q.Set("max_pages", fmt.Sprintf("%d", p.MaxPages))
+	}
+	setIf(q, "condition", p.Condition)
+	if p.PrimeOnly {
+		q.Set("prime_only", "true")
+	}
+	setIf(q, "zip_code", p.ZipCode)
+	return c.doJSON(ctx, "GET", "/api/v1/amazon/offers", q, nil)
+}
+
+// Bestsellers calls GET /v1/amazon/bestsellers: one Best Sellers or New
+// Releases chart page (5 credits; partial pages are free).
+func (c *Client) Bestsellers(ctx context.Context, p BestsellersParams) (map[string]any, error) {
+	q := url.Values{}
+	setIf(q, "domain", p.Domain)
+	setIf(q, "list", p.List)
+	setIf(q, "category", p.Category)
+	if p.Page > 0 {
+		q.Set("page", fmt.Sprintf("%d", p.Page))
+	}
+	setIf(q, "country", p.Country)
+	return c.doJSON(ctx, "GET", "/api/v1/amazon/bestsellers", q, nil)
+}
+
+// BestsellerCategories calls GET /v1/amazon/bestsellers/categories: department
+// slugs and subcategory node ids. Free, cached 24 h.
+func (c *Client) BestsellerCategories(ctx context.Context, p BestsellerCategoriesParams) (map[string]any, error) {
+	q := url.Values{}
+	setIf(q, "domain", p.Domain)
+	setIf(q, "list", p.List)
+	setIf(q, "category", p.Category)
+	setIf(q, "country", p.Country)
+	return c.doJSON(ctx, "GET", "/api/v1/amazon/bestsellers/categories", q, nil)
+}
+
+func setIf(q url.Values, key, value string) {
+	if value != "" {
+		q.Set(key, value)
+	}
 }
 
 // CreateBatch starts a new async batch job.
@@ -215,7 +320,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, q url.Values, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "amazonscraperapi-go/0.1.6")
+	req.Header.Set("User-Agent", "amazonscraperapi-go/0.2.0")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
